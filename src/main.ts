@@ -12,12 +12,19 @@ import { isAbsolute, join } from "path";
 import { EpubGlassBridge } from "./epub-bridge";
 import { configureSliderValue } from "./settings-slider";
 import {
+  ENHANCED_NATIVE_MATERIAL,
+  FULLSCREEN_UI_NATIVE_MATERIAL,
+  HUD_NATIVE_MATERIAL,
+  MENU_NATIVE_MATERIAL,
   NATIVE_DEPTH_MAX,
   NATIVE_DEPTH_SCHEMA,
   NATIVE_PROFILE,
   NativeMaterialState,
+  POPOVER_NATIVE_MATERIAL,
+  SIDEBAR_NATIVE_MATERIAL,
   isNativeMaterialState,
   migrateNativeDepth,
+  nativeStatesEqual,
   nativeTargetState,
   supportsNativeRuntime,
 } from "./native-material";
@@ -30,11 +37,14 @@ interface LiquidGlassSettings {
   borderOpacity: number;
   shadowStrength: number;
   textHaloStrength: number;
+  glassSheenStrength: number;
   noteMaterial: boolean;
   nativeFogEnabled: boolean;
   nativeGlassDepth: number;
   nativeDepthSchema: number;
   nativeEnhancedMaterial: boolean;
+  nativeVisualEffectMaterial: number;
+  nativeActiveWhenUnfocused: boolean;
 }
 
 interface LegacySettings extends Partial<LiquidGlassSettings> {
@@ -47,6 +57,8 @@ interface LegacySettings extends Partial<LiquidGlassSettings> {
   motion?: boolean;
   nativeFogRetention?: number;
   polishMedia?: boolean;
+  nativeGlassEngine?: unknown;
+  nativeGlassTintStrength?: unknown;
 }
 
 const DEFAULT_SETTINGS: LiquidGlassSettings = {
@@ -57,11 +69,14 @@ const DEFAULT_SETTINGS: LiquidGlassSettings = {
   borderOpacity: 46,
   shadowStrength: 14,
   textHaloStrength: 0,
+  glassSheenStrength: 80,
   noteMaterial: true,
   nativeFogEnabled: false,
   nativeGlassDepth: NATIVE_DEPTH_MAX,
   nativeDepthSchema: NATIVE_DEPTH_SCHEMA,
-  nativeEnhancedMaterial: false,
+  nativeEnhancedMaterial: true,
+  nativeVisualEffectMaterial: HUD_NATIVE_MATERIAL,
+  nativeActiveWhenUnfocused: true,
 };
 
 interface NativeWindowBridge {
@@ -94,6 +109,7 @@ interface NativeVibrancyAddon {
   getState(handle: Uint8Array): unknown;
   inspect(handle: Uint8Array): string;
   processId(): number;
+  restoreBaseline?(handle: Uint8Array): boolean;
   setState(handle: Uint8Array, state: NativeMaterialState): boolean;
   stateVersion(): number;
 }
@@ -107,6 +123,7 @@ interface NativeWindowState {
 const ROOT_CLASS = "liquid-glass-enabled";
 const NOTE_MATERIAL_CLASS = "liquid-glass-note-material";
 const TEXT_HALO_CLASS = "liquid-glass-text-halo";
+const GLASS_SHEEN_CLASS = "liquid-glass-sheen";
 const REMOVED_CLASSES = [
   "liquid-glass-material",
   "liquid-glass-note-sheet",
@@ -123,9 +140,23 @@ const CSS_VARIABLES = [
   "--lg-radius",
   "--lg-border-opacity",
   "--lg-shadow-strength",
+  "--lg-sheen-strength",
+  "--lg-glass-edge-alpha",
+  "--lg-glass-fill-alpha",
+  "--lg-glass-card-alpha",
+  "--lg-glass-overlay-blur",
   "--lg-text-halo-alpha",
   "--lg-text-halo-blur",
 ] as const;
+
+const ALLOWED_VISUAL_EFFECT_MATERIALS = new Set([
+  HUD_NATIVE_MATERIAL,
+  FULLSCREEN_UI_NATIVE_MATERIAL,
+  POPOVER_NATIVE_MATERIAL,
+  MENU_NATIVE_MATERIAL,
+  ENHANCED_NATIVE_MATERIAL,
+  SIDEBAR_NATIVE_MATERIAL,
+]);
 
 export default class LiquidGlassPlugin extends Plugin {
   settings: LiquidGlassSettings = { ...DEFAULT_SETTINGS };
@@ -165,10 +196,26 @@ export default class LiquidGlassPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "apply-strong-liquid-glass",
+      name: "开启强效 Liquid Glass（HUD 深透 + 棱镜高光）",
+      callback: () => {
+        void this.applyStrongLiquidGlassPreset();
+      },
+    });
+
+    this.addCommand({
       id: "restore-liquid-glass-material",
       name: "恢复标准 Liquid Glass 材质",
       callback: () => {
         void this.applyLiquidGlassPreset();
+      },
+    });
+
+    this.addCommand({
+      id: "restore-liquid-glass-v1521-legacy",
+      name: "回退至 v1.5.21 传统透景模式",
+      callback: () => {
+        void this.restoreV1521LegacyPreset();
       },
     });
 
@@ -182,9 +229,16 @@ export default class LiquidGlassPlugin extends Plugin {
 
     this.addSettingTab(new LiquidGlassSettingTab(this.app, this));
 
-    // Obsidian owns every native macOS window material. This plugin only
-    // attaches static CSS state to documents exposed by the workspace API.
     this.manageDocument(document);
+    const handleFullscreenChange = () => {
+      this.refreshDocuments();
+    };
+    this.registerDomEvent(document, "fullscreenchange", handleFullscreenChange);
+    window.addEventListener("fullscreenchange", handleFullscreenChange);
+    this.register(() => {
+      window.removeEventListener("fullscreenchange", handleFullscreenChange);
+    });
+
     this.registerEvent(
       this.app.workspace.on("window-open", (_workspaceWindow, win) => {
         this.manageDocument(win.document);
@@ -204,9 +258,7 @@ export default class LiquidGlassPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.workspace.on("css-change", () => {
-        for (const doc of this.managedDocuments) {
-          this.epubBridge.refreshDocument(doc);
-        }
+        this.refreshDocuments();
       }),
     );
     this.app.workspace.onLayoutReady(() => {
@@ -233,6 +285,18 @@ export default class LiquidGlassPlugin extends Plugin {
       : typeof saved?.opacity === "number"
         ? 100 - saved.opacity
         : undefined;
+
+    // Migrate old v1.5.22 glass-clear or unconfigured settings to glitch-free HUD material.
+    let visualMaterial = typeof saved?.nativeVisualEffectMaterial === "number"
+      && ALLOWED_VISUAL_EFFECT_MATERIALS.has(saved.nativeVisualEffectMaterial)
+      ? saved.nativeVisualEffectMaterial
+      : DEFAULT_SETTINGS.nativeVisualEffectMaterial;
+    if (
+      saved?.nativeGlassEngine === "glass-clear"
+      || saved?.nativeGlassEngine === "glass-regular"
+    ) {
+      visualMaterial = HUD_NATIVE_MATERIAL;
+    }
 
     this.settings = {
       enabled: booleanSetting(saved?.enabled, DEFAULT_SETTINGS.enabled),
@@ -267,6 +331,12 @@ export default class LiquidGlassPlugin extends Plugin {
         0,
         100,
       ),
+      glassSheenStrength: numberSetting(
+        saved?.glassSheenStrength,
+        DEFAULT_SETTINGS.glassSheenStrength,
+        0,
+        100,
+      ),
       noteMaterial: booleanSetting(
         saved?.noteMaterial,
         booleanSetting(saved?.noteSheet, DEFAULT_SETTINGS.noteMaterial),
@@ -282,10 +352,13 @@ export default class LiquidGlassPlugin extends Plugin {
       nativeEnhancedMaterial: booleanSetting(
         saved?.nativeEnhancedMaterial, DEFAULT_SETTINGS.nativeEnhancedMaterial,
       ),
+      nativeVisualEffectMaterial: visualMaterial,
+      nativeActiveWhenUnfocused: booleanSetting(
+        saved?.nativeActiveWhenUnfocused,
+        DEFAULT_SETTINGS.nativeActiveWhenUnfocused,
+      ),
     };
 
-    // Persist only the compositor-safe schema. Legacy blur, animation,
-    // palette, tint, saturation and media-polish values are discarded.
     await this.saveData({ ...this.settings });
   }
 
@@ -353,15 +426,22 @@ export default class LiquidGlassPlugin extends Plugin {
     const interfaceAlpha = 1 - settings.interfaceTransparency / 100;
     const noteAlpha = 1 - settings.noteTransparency / 100;
     const haloRatio = settings.textHaloStrength / 100;
+    const sheenRatio = settings.glassSheenStrength / 100;
 
-    // Commit validated variables before enabling the material classes. A new
-    // detached document therefore never sees transparent CSS with no alpha.
     root.style.setProperty("--lg-interface-alpha", interfaceAlpha.toFixed(3));
     root.style.setProperty("--lg-note-alpha", noteAlpha.toFixed(3));
     root.style.setProperty("--lg-note-alpha-percent", `${(noteAlpha * 100).toFixed(1)}%`);
     root.style.setProperty("--lg-radius", `${settings.radius}px`);
     root.style.setProperty("--lg-border-opacity", `${settings.borderOpacity / 100}`);
     root.style.setProperty("--lg-shadow-strength", `${settings.shadowStrength / 100}`);
+    root.style.setProperty("--lg-sheen-strength", sheenRatio.toFixed(3));
+    root.style.setProperty("--lg-glass-edge-alpha", (sheenRatio * 0.34).toFixed(3));
+    root.style.setProperty("--lg-glass-fill-alpha", (sheenRatio * 0.14).toFixed(3));
+    root.style.setProperty("--lg-glass-card-alpha", (sheenRatio * 0.24).toFixed(3));
+    root.style.setProperty(
+      "--lg-glass-overlay-blur",
+      `${(8 + sheenRatio * 18).toFixed(1)}px`,
+    );
     root.style.setProperty("--lg-text-halo-alpha", (haloRatio * 0.1).toFixed(3));
     root.style.setProperty(
       "--lg-text-halo-blur",
@@ -378,6 +458,10 @@ export default class LiquidGlassPlugin extends Plugin {
       TEXT_HALO_CLASS,
       settings.enabled && settings.textHaloStrength > 0,
     );
+    body.classList.toggle(
+      GLASS_SHEEN_CLASS,
+      settings.enabled && settings.glassSheenStrength > 0,
+    );
     body.classList.toggle(ROOT_CLASS, settings.enabled);
     this.epubBridge.refreshDocument(doc);
     this.applyNativeFog(doc);
@@ -391,14 +475,13 @@ export default class LiquidGlassPlugin extends Plugin {
         ROOT_CLASS,
         NOTE_MATERIAL_CLASS,
         TEXT_HALO_CLASS,
+        GLASS_SHEEN_CLASS,
         ...REMOVED_CLASSES,
       );
       delete body.dataset.liquidGlassPalette;
     }
     for (const variable of CSS_VARIABLES) root.style.removeProperty(variable);
 
-    // Remove variables used by every earlier prototype so disabling the
-    // plugin is a complete CSS rollback, with no native cleanup required.
     for (const variable of [
       "--lg-interface-opacity",
       "--lg-note-opacity",
@@ -427,6 +510,25 @@ export default class LiquidGlassPlugin extends Plugin {
     new Notice(this.settings.enabled ? "Liquid Glass 已开启" : "Liquid Glass 已关闭");
   }
 
+  async applyStrongLiquidGlassPreset(): Promise<void> {
+    this.settings = {
+      ...this.settings,
+      enabled: true,
+      interfaceTransparency: 100,
+      noteTransparency: 100,
+      noteMaterial: true,
+      glassSheenStrength: 80,
+      nativeFogEnabled: true,
+      nativeGlassDepth: NATIVE_DEPTH_MAX,
+      nativeDepthSchema: NATIVE_DEPTH_SCHEMA,
+      nativeEnhancedMaterial: true,
+      nativeVisualEffectMaterial: HUD_NATIVE_MATERIAL,
+      nativeActiveWhenUnfocused: true,
+    };
+    await this.saveSettings();
+    new Notice("已开启强效 Liquid Glass（HUD 深透玻璃 + 棱镜高光）");
+  }
+
   async applyLiquidGlassPreset(): Promise<void> {
     this.restoreAllNativeWindows();
     this.settings = { ...DEFAULT_SETTINGS };
@@ -434,13 +536,47 @@ export default class LiquidGlassPlugin extends Plugin {
     new Notice("已恢复标准 Liquid Glass 材质");
   }
 
+  async restoreV1521LegacyPreset(): Promise<void> {
+    this.settings = {
+      ...this.settings,
+      enabled: true,
+      glassSheenStrength: 0,
+      nativeFogEnabled: true,
+      nativeEnhancedMaterial: true,
+      nativeVisualEffectMaterial: ENHANCED_NATIVE_MATERIAL,
+      nativeGlassDepth: NATIVE_DEPTH_MAX,
+      nativeActiveWhenUnfocused: false,
+    };
+    await this.saveSettings();
+    new Notice("已回退至 v1.5.21 传统透景模式");
+  }
+
   async restoreNativeBenchmark(): Promise<void> {
     this.restoreAllNativeWindows();
     this.settings.nativeFogEnabled = false;
     this.settings.nativeGlassDepth = NATIVE_DEPTH_MAX;
     this.settings.nativeEnhancedMaterial = false;
+    this.settings.nativeVisualEffectMaterial = SIDEBAR_NATIVE_MATERIAL;
+    this.settings.glassSheenStrength = 0;
     await this.saveSettings();
-    new Notice("已恢复 v1.5.10 原生雾层；正文与界面设置保持不变");
+    new Notice("已恢复 v1.5.10 安全基准（原生雾层与高光已关闭）");
+  }
+
+  getNativeDiagnostics(): { supported: boolean; summary: string } {
+    try {
+      const hostWindow = (this.primaryDocument?.defaultView ?? window) as NativeHostWindow;
+      const addon = this.getNativeAddon(hostWindow);
+      const bridge = hostWindow.electronWindow;
+      const summary = bridge
+        ? addon.inspect(bridge.getNativeWindowHandle())
+        : "window handle unavailable";
+      return { supported: true, summary };
+    } catch (error) {
+      return {
+        supported: false,
+        summary: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   private applyNativeFog(doc: Document): void {
@@ -449,14 +585,9 @@ export default class LiquidGlassPlugin extends Plugin {
     const isPrimaryDocument = doc === this.primaryDocument;
     const shouldApply = this.settings.enabled
       && this.settings.nativeFogEnabled
-      && doc.body?.classList.contains("is-translucent");
+      && doc.body?.classList.contains("is-translucent")
+      && !doc.body?.classList.contains("is-fullscreen");
 
-    // Obsidian 1.13.4 opens Settings in an independent about:blank
-    // BrowserWindow. That auxiliary window deliberately has no full-window
-    // NSVisualEffectView. Native fog ownership is therefore restricted to the
-    // plugin's primary workspace document; CSS can still be managed in every
-    // document without turning one unsupported auxiliary window into a global
-    // rollback of the working main window.
     if (!bridge || !isPrimaryDocument || !shouldApply) {
       if (bridge) this.restoreNativeBridge(bridge);
       return;
@@ -477,28 +608,27 @@ export default class LiquidGlassPlugin extends Plugin {
         document: doc,
       };
       const target = nativeTargetState(
-        this.settings.nativeGlassDepth,
+        {
+          depth: this.settings.nativeGlassDepth,
+          enhanced: this.settings.nativeEnhancedMaterial,
+          visualEffectMaterial: this.settings.nativeVisualEffectMaterial,
+          activeWhenUnfocused: this.settings.nativeActiveWhenUnfocused,
+        },
         state.baseline,
-        this.settings.nativeEnhancedMaterial,
       );
       if (
         priorState
-        && Math.abs(priorState.applied.alpha - target.alpha) < 0.001
-        && Math.abs(current.alpha - target.alpha) < 0.001
-        && priorState.applied.material === target.material
-        && current.material === target.material
+        && nativeStatesEqual(priorState.applied, target)
+        && nativeStatesEqual(current, target)
       ) return;
 
-      // Keep the baseline available for recovery even if a write/readback fails.
       this.nativeWindows.set(bridge, state);
       this.withNativeSentinel(() => {
         if (!addon.setState(handle, target)) {
-          throw new Error("原生玻璃层拒绝了透明度更新");
+          throw new Error("原生玻璃层拒绝了状态更新");
         }
         const readback = addon.getState(handle);
-        if (!isNativeMaterialState(readback)
-          || Math.abs(readback.alpha - target.alpha) >= 0.001
-          || readback.material !== target.material) {
+        if (!isNativeMaterialState(readback) || !nativeStatesEqual(readback, target)) {
           throw new Error("原生玻璃层状态回读不一致");
         }
       });
@@ -536,13 +666,15 @@ export default class LiquidGlassPlugin extends Plugin {
       const addon = this.getNativeAddon(hostWindow);
       const handle = bridge.getNativeWindowHandle();
       this.withNativeSentinel(() => {
-        if (!addon.setState(handle, state.baseline)) {
+        const ok = typeof addon.restoreBaseline === "function"
+          ? addon.restoreBaseline(handle)
+          : addon.setState(handle, state.baseline);
+        if (!ok) {
           throw new Error("无法恢复原生玻璃层");
         }
         const restoredState = addon.getState(handle);
         if (!isNativeMaterialState(restoredState)
-          || Math.abs(restoredState.alpha - state.baseline.alpha) >= 0.001
-          || restoredState.material !== state.baseline.material) {
+          || !nativeStatesEqual(restoredState, state.baseline)) {
           throw new Error("原生玻璃层未完整恢复");
         }
       });
@@ -569,7 +701,7 @@ export default class LiquidGlassPlugin extends Plugin {
     const runtime = remote.process;
     if (!supportsNativeRuntime(runtime, apiVersion)) {
       throw new Error(
-        `运行时不匹配（需要 Obsidian ${NATIVE_PROFILE.obsidian.join(" 或 ")} / Electron ${NATIVE_PROFILE.electron} / arm64；当前 Obsidian ${apiVersion} / Electron ${runtime.versions.electron ?? "未知"} / ${runtime.arch}）`,
+        `运行时不匹配（需要 Obsidian ${NATIVE_PROFILE.obsidian.join(" / ")} / Electron ${NATIVE_PROFILE.electron} / arm64；当前 Obsidian ${apiVersion} / Electron ${runtime.versions.electron ?? "未知"} / ${runtime.arch}）`,
       );
     }
 
@@ -581,7 +713,7 @@ export default class LiquidGlassPlugin extends Plugin {
       || typeof addon.getState !== "function"
       || typeof addon.setState !== "function"
       || typeof addon.stateVersion !== "function"
-      || addon.stateVersion() !== 2
+      || addon.stateVersion() !== 4
       || addon.processId() !== runtime.pid
     ) {
       throw new Error("原生模块协议不匹配，或未运行在 Obsidian 主进程");
@@ -602,8 +734,8 @@ export default class LiquidGlassPlugin extends Plugin {
     const absolutePluginDir = isAbsolute(pluginDir)
       ? pluginDir
       : join(adapter.getBasePath(), pluginDir);
-    // A new filename avoids Electron remote.require's cached v1 alpha-only addon.
-    this.nativeAddonPath = join(absolutePluginDir, "vibrancy_material.node");
+    // Distinct v4 filename avoids Electron remote.require caching v3/v2 addons.
+    this.nativeAddonPath = join(absolutePluginDir, "vibrancy_hud.node");
     this.nativeSentinelPath = join(absolutePluginDir, ".native-alpha-pending");
     return { addon: this.nativeAddonPath, sentinel: this.nativeSentinelPath };
   }
@@ -630,6 +762,7 @@ export default class LiquidGlassPlugin extends Plugin {
       this.settings.nativeFogEnabled = false;
       this.settings.nativeGlassDepth = NATIVE_DEPTH_MAX;
       this.settings.nativeEnhancedMaterial = false;
+      this.settings.nativeVisualEffectMaterial = SIDEBAR_NATIVE_MATERIAL;
       await this.saveData({ ...this.settings });
       return true;
     } catch {
@@ -652,7 +785,7 @@ class LiquidGlassSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Liquid Glass")
-      .setDesc("使用 Obsidian 的 macOS 原生半透明窗口作为唯一材质；基础模式保持 v1.5.10 的 Core-owned 架构。")
+      .setDesc("使用 macOS 原生半透明窗口与 HUD 深透材质（支持 Obsidian 1.15.1，零滚动花屏）。")
       .addToggle((toggle) =>
         toggle.setValue(settings.enabled).onChange(async (value) => {
           settings.enabled = value;
@@ -661,20 +794,32 @@ class LiquidGlassSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("唯一材质")
-      .setDesc("请先在“外观”中开启“半透明窗口”。固定界面与正文背板仍沿用 v1.5.10 稳定路径。")
+      .setName("快捷预设与安全回退")
+      .setDesc("一键切换强效 Liquid Glass，或随时回退至 v1.5.21 / v1.5.10 安全基线。")
       .addButton((button) =>
-        button.setButtonText("恢复标准材质").setCta().onClick(async () => {
-          await this.plugin.applyLiquidGlassPreset();
+        button.setButtonText("强效 Liquid Glass").setCta().onClick(async () => {
+          await this.plugin.applyStrongLiquidGlassPreset();
+          this.display();
+        }),
+      )
+      .addButton((button) =>
+        button.setButtonText("回退 v1.5.21").onClick(async () => {
+          await this.plugin.restoreV1521LegacyPreset();
+          this.display();
+        }),
+      )
+      .addButton((button) =>
+        button.setButtonText("恢复 v1.5.10").onClick(async () => {
+          await this.plugin.restoreNativeBenchmark();
           this.display();
         }),
       );
 
-    new Setting(containerEl).setName("真实透景").setHeading();
+    new Setting(containerEl).setName("真实透景与 UI 玻璃质感").setHeading();
 
     this.addSlider(
       "界面透光率",
-      "独立控制固定界面区域；100% 不添加界面底色，0% 为不透明界面。不会改变正文透光率。",
+      "独立控制固定界面区域；100% 不添加界面底色，0% 为不透明界面。",
       settings.interfaceTransparency,
       0,
       100,
@@ -686,13 +831,25 @@ class LiquidGlassSettingTab extends PluginSettingTab {
 
     this.addSlider(
       "正文透光率",
-      "单独控制 Markdown 与 EPUB 的固定视口背板；100% 完全透景，0% 为不透明正文。不会改变界面透光率。",
+      "单独控制 Markdown 与 EPUB 的固定视口背板；100% 完全透景，0% 为不透明正文。",
       settings.noteTransparency,
       0,
       100,
       1,
       (value) => {
         settings.noteTransparency = value;
+      },
+    );
+
+    this.addSlider(
+      "液态玻璃高光与层级",
+      "增强侧边栏、标签胶囊、状态栏、菜单/命令面板与卡片的镜面高光与边缘层次；调至 0% 即回退经典极简外观。",
+      settings.glassSheenStrength,
+      0,
+      100,
+      2,
+      (value) => {
+        settings.glassSheenStrength = value;
       },
     );
 
@@ -706,11 +863,17 @@ class LiquidGlassSettingTab extends PluginSettingTab {
         }),
       );
 
-    new Setting(containerEl).setName("原生透景深化（本机）").setHeading();
+    new Setting(containerEl).setName("原生透景深化（macOS 本机）").setHeading();
 
+    const diag = this.plugin.getNativeDiagnostics();
     new Setting(containerEl)
-      .setName("深化原生透景")
-      .setDesc("调节主工作区的 macOS 原生透景层。支持 arm64 / Obsidian 1.13.4 或 1.13.7 / Electron 39.8.3；应用前检查主进程及唯一全窗玻璃层。")
+      .setName("启用原生透景深化")
+      .setDesc(
+        `支持 arm64 / Obsidian ${NATIVE_PROFILE.obsidian.join(", ")} / Electron ${NATIVE_PROFILE.electron}。`
+        + (diag.supported
+          ? " 保持宿主原生窗口不透明标志，无滚动花屏。"
+          : ` 原生未激活原因：${diag.summary}`),
+      )
       .addToggle((toggle) =>
         toggle.setValue(settings.nativeFogEnabled).onChange(async (value) => {
           settings.nativeFogEnabled = value;
@@ -719,9 +882,51 @@ class LiquidGlassSettingTab extends PluginSettingTab {
         }),
       );
 
+    new Setting(containerEl)
+      .setName("增强透景材质")
+      .setDesc("启用下方所选的低雾原生材质；关闭则恢复宿主原始 Sidebar 材质。")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.nativeEnhancedMaterial).onChange(async (value) => {
+          settings.nativeEnhancedMaterial = value;
+          await this.plugin.saveSettings();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("原生透景材质档位")
+      .setDesc("macOS 27 下 HUDWindow (13) 仅保留 40%–48% 雾层填充，比 Sidebar/UnderWindowBackground (80%) 通透约一倍。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption(String(HUD_NATIVE_MATERIAL), "HUDWindow（13 · 最通透深透 · 推荐）")
+          .addOption(String(FULLSCREEN_UI_NATIVE_MATERIAL), "FullScreenUI（15 · 清透全景）")
+          .addOption(String(POPOVER_NATIVE_MATERIAL), "Popover（6 · 轻雾浮层）")
+          .addOption(String(MENU_NATIVE_MATERIAL), "Menu（5 · 柔和菜单）")
+          .addOption(String(ENHANCED_NATIVE_MATERIAL), "UnderWindowBackground（21 · v1.5.21 传统）")
+          .addOption(String(SIDEBAR_NATIVE_MATERIAL), "Sidebar（7 · Obsidian 默认）")
+          .setValue(String(settings.nativeVisualEffectMaterial))
+          .onChange(async (value) => {
+            const parsed = Number(value);
+            if (ALLOWED_VISUAL_EFFECT_MATERIALS.has(parsed)) {
+              settings.nativeVisualEffectMaterial = parsed;
+              settings.nativeEnhancedMaterial = parsed !== SIDEBAR_NATIVE_MATERIAL;
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("失焦保持透景")
+      .setDesc("窗口未激活时仍保持原生透景活力，避免切换到其他应用时变成不透明灰底。")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.nativeActiveWhenUnfocused).onChange(async (value) => {
+          settings.nativeActiveWhenUnfocused = value;
+          await this.plugin.saveSettings();
+        }),
+      );
+
     this.addSlider(
       "原生透景强度",
-      "方向已修正：0 为最弱原生透景，150 为完整原生透景（相当于上一版的 0）。数值越大，原生背景透景贡献越强；不是整窗或文字的透明度。更通透的材质由下方增强开关控制。",
+      "0 为最弱原生透景，150 为完整原生透景；推荐配合 150 使用，避免淡出整个原生层露出黑底。",
       settings.nativeGlassDepth,
       0,
       NATIVE_DEPTH_MAX,
@@ -733,31 +938,11 @@ class LiquidGlassSettingTab extends PluginSettingTab {
       false,
     );
 
-    new Setting(containerEl)
-      .setName("增强透景材质（实验）")
-      .setDesc("在原有玻璃层上使用 macOS under-window 背板材质，尝试减轻 sidebar 的厚雾感；不添加第二层玻璃或私有滤镜。实际外观随系统主题变化，关闭即恢复原材质。推荐配合强度 150 使用。")
-      .addToggle((toggle) =>
-        toggle.setValue(settings.nativeEnhancedMaterial).onChange(async (value) => {
-          settings.nativeEnhancedMaterial = value;
-          await this.plugin.saveSettings();
-        }),
-      );
-
-    new Setting(containerEl)
-      .setName("安全回退")
-      .setDesc("立即恢复 macOS 原生雾层到 v1.5.10；不改变你现有的界面、正文、圆角和文字柔化设置。")
-      .addButton((button) =>
-        button.setButtonText("恢复 v1.5.10").onClick(async () => {
-          await this.plugin.restoreNativeBenchmark();
-          this.display();
-        }),
-      );
-
     new Setting(containerEl).setName("保留的柔化效果").setHeading();
 
     this.addSlider(
       "文字周围柔化",
-      "保留你喜欢的静态文字柔化；0% 完全关闭。当前稳定默认值为 0%，不在滚动或缩放时切换。",
+      "静态文字柔化；0% 完全关闭，不在滚动或缩放时切换。",
       settings.textHaloStrength,
       0,
       100,
@@ -808,7 +993,7 @@ class LiquidGlassSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("稳定渲染路径")
-      .setDesc("CSS 浮层模糊、滚动补偿、动态取色与媒体特效已停用；真实模糊只由 macOS 原生材质提供。");
+      .setDesc("正文滚动层保持零 JS 监听、零滚动区滤镜与原生窗口安全标志。");
   }
 
   private addSlider(

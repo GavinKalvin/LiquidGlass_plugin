@@ -15,9 +15,15 @@ const material = await import(
 );
 const {
   nativeMaterialAlpha, legacyRetentionToDepth, supportsNativeRuntime,
-  migrateNativeDepth, nativeTargetState, isNativeMaterialState,
+  migrateNativeDepth, nativeTargetState, isNativeMaterialState, nativeStatesEqual,
 } = material;
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-12);
+
+const vevBaseline = {
+  alpha: 0.72,
+  material: 7,
+  activeState: false,
+};
 
 test("old strengths migrate once while retaining the same native state", () => {
   for (const baseline of [0.4, 0.72, 1]) {
@@ -70,26 +76,62 @@ test("missing and malformed migration values default to a full native backdrop",
   assert.equal(migrateNativeDepth(undefined, undefined, 100), 150);
 });
 
-test("enhanced material changes the backdrop, not text or whole-window opacity", () => {
-  for (const baseline of [{ alpha: 1, material: 7 }, { alpha: 0.72, material: 13 }]) {
-    assert.deepEqual(nativeTargetState(150, baseline, false), baseline);
-    assert.deepEqual(nativeTargetState(150, baseline, true), {
-      alpha: baseline.alpha, material: 21,
-    });
-    assert.deepEqual(nativeTargetState(150, baseline, false), baseline);
-    assert.equal(nativeTargetState(0, baseline, true).material, 21);
-  }
+test("HUDWindow material and activeState construct valid native states cleanly", () => {
+  assert.deepEqual(nativeTargetState(150, vevBaseline, false), vevBaseline);
+  assert.deepEqual(nativeTargetState(150, vevBaseline, true), {
+    ...vevBaseline,
+    material: 13,
+  });
+
+  const hudTarget = nativeTargetState(
+    {
+      depth: 150,
+      enhanced: true,
+      visualEffectMaterial: 13,
+      activeWhenUnfocused: true,
+    },
+    vevBaseline,
+  );
+  assert.deepEqual(hudTarget, {
+    alpha: 0.72,
+    material: 13,
+    activeState: true,
+  });
+
+  const legacyTarget = nativeTargetState(
+    {
+      depth: 150,
+      enhanced: true,
+      visualEffectMaterial: 21,
+      activeWhenUnfocused: false,
+    },
+    vevBaseline,
+  );
+  assert.deepEqual(legacyTarget, {
+    alpha: 0.72,
+    material: 21,
+    activeState: false,
+  });
 });
 
 test("invalid native state is rejected before applying or capturing a baseline", () => {
-  for (const invalid of [null, {}, { alpha: NaN, material: 7 },
-    { alpha: Infinity, material: 7 }, { alpha: -0.1, material: 7 },
-    { alpha: 1.1, material: 7 }, { alpha: 1, material: 20 },
-    { alpha: 1, material: 7.5 }, { alpha: 1, material: "7" }]) {
+  for (const invalid of [
+    null,
+    {},
+    { ...vevBaseline, alpha: NaN },
+    { ...vevBaseline, alpha: Infinity },
+    { ...vevBaseline, alpha: -0.1 },
+    { ...vevBaseline, alpha: 1.1 },
+    { ...vevBaseline, material: 20 },
+    { ...vevBaseline, material: 7.5 },
+    { ...vevBaseline, material: "7" },
+    { alpha: 1, material: 13 },
+  ]) {
     assert.equal(isNativeMaterialState(invalid), false);
   }
-  assert.ok(isNativeMaterialState({ alpha: 1, material: 7 }));
-  assert.ok(isNativeMaterialState({ alpha: 0.72, material: 21 }));
+  assert.ok(isNativeMaterialState(vevBaseline));
+  assert.ok(isNativeMaterialState({ alpha: 1, material: 13, activeState: true }));
+  assert.ok(nativeStatesEqual(vevBaseline, { ...vevBaseline }));
 });
 
 test("native path accepts only the listed exact host fingerprints", () => {
@@ -99,6 +141,7 @@ test("native path accepts only the listed exact host fingerprints", () => {
   };
   assert.ok(supportsNativeRuntime(host, "1.13.4"));
   assert.ok(supportsNativeRuntime(host, "1.13.7"));
+  assert.ok(supportsNativeRuntime(host, "1.15.1"));
   for (const version of ["1.13.1", "1.13.8", "2.0.0", ""]) {
     assert.equal(supportsNativeRuntime(host, version), false);
   }
@@ -109,5 +152,5 @@ test("native path accepts only the listed exact host fingerprints", () => {
     { ...host, arch: "x64" },
     { ...host, versions: { electron: "40.0.0" } },
     { ...host, versions: {} },
-  ]) assert.equal(supportsNativeRuntime(altered, "1.13.7"), false);
+  ]) assert.equal(supportsNativeRuntime(altered, "1.15.1"), false);
 });

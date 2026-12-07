@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## 1.5.23 — 2026-12-07
+
+### Added
+
+- Added Obsidian `1.15.1` (`Electron 39.8.3` / `arm64`) to the verified native runtime profile after inspecting `obsidian-1.15.1.asar`.
+- Upgraded the native module to `vibrancy_hud.node` (protocol v4) with selectable low-fog `NSVisualEffectMaterial` presets: `HUDWindow (13)` (default, 40% dark / 48% light fill opacity vs 80% / 84% on `Sidebar` and `UnderWindowBackground`), `FullScreenUI (15)`, `Popover (6)`, `Menu (5)`, `UnderWindowBackground (21)`, and `Sidebar (7)`.
+- Added `nativeActiveWhenUnfocused` (`NSVisualEffectStateActive`) so the window stays translucent when unfocused, and `restoreBaseline()` for full `alpha`, `material`, and `state` recovery.
+- Added `glassSheenStrength` (`液态玻璃高光与层级`, default `80%`) for static specular rim highlights, luminous active/hover pills, frosted popups/menus/command palette (`.menu`, `.prompt`, `.suggestion-container`, `.popover`, `.modal`), and translucent Markdown property/callout/code cards without putting `backdrop-filter` on scrolling regions or the status bar.
+- Added one-click presets & rollback buttons/commands (`强效 Liquid Glass`, `回退 v1.5.21`, `恢复 v1.5.10`).
+
+### Fixed
+
+- Preserved host `NSWindow.isOpaque = YES` and `NSVisualEffectView` ownership to prevent Chromium `CALayerTreeCoordinator` scroll ghosting/corruption on Obsidian's non-`transparent` `BrowserWindow`, and added automatic cleanup of any leftover injected `liquid-glass.native-glass-view` from intermediate experiments.
+- Updated sidebar and Current Note AI selectors to support Obsidian 1.15+ `.mod-primary-split` and `.mod-secondary-split` alongside `.mod-left-split` and `.mod-right-split`, and cleared `.workspace-tab-header.is-active` pseudo-element corner artifacts when glass pill styling is active.
+
 ## 1.5.21 — 2026-10-02
 
 ### Fixed

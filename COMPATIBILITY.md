@@ -6,21 +6,21 @@ The CSS material path requires macOS and Obsidian's **Translucent window** optio
 
 ## Native fog-depth profile
 
-The v2 `vibrancy_material.node` in v1.5.20 is accepted only when all of the following match:
+The v4 `vibrancy_hud.node` in v1.5.23 is accepted only when all of the following match:
 
 | Component | Required value |
 | --- | --- |
 | Operating system | macOS |
 | Architecture | arm64 / Apple Silicon |
-| Obsidian API version | 1.13.4 or 1.13.7 |
+| Obsidian API version | 1.13.4, 1.13.7, or 1.15.1 |
 | Electron | 39.8.3 |
 | Process | Electron browser/main process |
 
 The plugin fails closed when any fingerprint differs. The CSS-only Liquid Glass path remains available.
 
-The 1.13.7 profile was added after inspecting this machine's installed Obsidian archive and Electron framework: the runtime remains Electron 39.8.3, and the host still uses sidebar vibrancy for translucent windows. This does not substitute for the addon's live check of exactly one full-window behind-window visual-effect view. Live native application and visual regression remain pending until the installed plugin is reloaded.
+The `1.13.7` and `1.15.1` profiles were added after inspecting this machine's installed Obsidian archives and Electron framework: the runtime remains Electron 39.8.3, and the host still uses `setBackgroundColor("#00000000")` with `setVibrancy("sidebar")` for translucent windows. This does not substitute for the addon's live check of exactly one full-window behind-window visual-effect view.
 
-Native depth accepts 0–150, with higher values restoring more of the native backdrop. At 150 the captured host alpha is restored; 0 retains 18% of that alpha. This fixes the reversed visual direction reported on this machine: fading out the backdrop can reveal an opaque window rather than stronger translucency. The optional enhanced profile changes only the validated view's public material to under-window, and restores the captured original material when disabled. Its visual improvement must be confirmed on the user's system after reload.
+Native depth accepts 0–150, with higher values restoring more of the native backdrop. At 150 the captured host alpha is restored; 0 retains 18% of that alpha. The enhanced profile changes only the validated `NSVisualEffectView`'s public `material` (defaulting to `HUDWindow` / `13`, which reduces the fill haze layer from 0.80/0.84 to 0.40/0.48 while keeping `NSWindow.isOpaque = YES`) and optional `state` (`NSVisualEffectStateActive`), and restores the captured original material, state, and alpha via `restoreBaseline()` when disabled.
 
 ## Unsupported environments
 

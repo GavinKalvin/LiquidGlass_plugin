@@ -1,9 +1,9 @@
 {
   "id": "liquid-glass",
   "name": "Liquid Glass",
-  "version": "1.5.21",
+  "version": "1.5.23",
   "minAppVersion": "1.8.0",
-  "description": "Stable Liquid Glass surfaces with direction-corrected native translucency and optional under-window material on a version-locked Mac host.",
+  "description": "Stronger glitch-free Liquid Glass with macOS HUDWindow low-fog native vibrancy, active unfocused state, and specular UI glass chrome.",
   "author": "GavinKalvin",
   "authorUrl": "https://github.com/GavinKalvin",
   "isDesktopOnly": true
